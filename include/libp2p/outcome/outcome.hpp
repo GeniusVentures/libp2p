@@ -23,16 +23,6 @@
   __OUTCOME_EXPAND(GET_MACRO(__VA_ARGS__, OUTCOME_TRY_2, OUTCOME_TRY_1))( \
       __VA_ARGS__)
 
-/**
- * __cpp_sized_deallocation macro interferes with protobuf generated files
- * and makes them uncompilable by means of clang
- * since it is not necessary outside of outcome internals
- * it can be safely undefined
- */
-#ifdef __cpp_sized_deallocation
-#undef __cpp_sized_deallocation
-#endif
-
 namespace libp2p::outcome {
   using namespace BOOST_OUTCOME_V2_NAMESPACE;  // NOLINT
 
