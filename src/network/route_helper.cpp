@@ -24,10 +24,13 @@
 #include <net/if.h>
 #elif defined(__APPLE__)
 #include <sys/socket.h>
-#include <sys/sysctl.h>
+#include <unistd.h>
+#include <netinet/in.h>
 #include <net/if.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <cerrno>
+#include <cstring>
 #endif
 
 namespace libp2p::network {
@@ -555,34 +558,71 @@ namespace libp2p::network {
 
 #elif defined(__APPLE__)
   outcome::result<RouteHelper::RouteInfo> RouteHelper::getRouteMacOS(const std::string &destination_ip) {
-    // Simplified implementation - in production, you'd want to use routing socket
-    struct ifaddrs *ifaddrs_ptr;
-    if (getifaddrs(&ifaddrs_ptr) == -1) {
+    if (destination_ip.find('\0') != std::string::npos) {
+      return std::error_code{EINVAL, std::system_category()};
+    }
+
+    sockaddr_in ipv4{};
+    sockaddr_in6 ipv6{};
+    sockaddr *addr;
+    socklen_t length;
+    if (inet_pton(AF_INET, destination_ip.c_str(), &ipv4.sin_addr) == 1) {
+      ipv4.sin_family = AF_INET;
+      ipv4.sin_port = htons(9);
+      addr = reinterpret_cast<sockaddr *>(&ipv4);
+      length = sizeof(ipv4);
+    } else if (inet_pton(AF_INET6, destination_ip.c_str(), &ipv6.sin6_addr) == 1) {
+      ipv6.sin6_family = AF_INET6;
+      ipv6.sin6_port = htons(9);
+      addr = reinterpret_cast<sockaddr *>(&ipv6);
+      length = sizeof(ipv6);
+    } else {
+      return std::error_code{EINVAL, std::system_category()};
+    }
+
+    // UDP connect selects a source without sending a packet.
+    const int fd = socket(addr->sa_family, SOCK_DGRAM, 0);
+    if (fd == -1) {
+      return std::error_code{errno, std::system_category()};
+    }
+    if (connect(fd, addr, length) == -1 || getsockname(fd, addr, &length) == -1) {
+      const int error = errno;
+      close(fd);
+      return std::error_code{error, std::system_category()};
+    }
+    close(fd);
+
+    if (addr->sa_family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&ipv6.sin6_addr)) {
+      return std::error_code{EADDRNOTAVAIL, std::system_category()};
+    }
+
+    auto ip = [](const sockaddr *address) -> const void * {
+      if (address->sa_family == AF_INET6) {
+        return &reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr;
+      }
+      return &reinterpret_cast<const sockaddr_in *>(address)->sin_addr;
+    };
+    char ip_str[INET6_ADDRSTRLEN];
+    const auto *source = ip(addr);
+    if (!inet_ntop(addr->sa_family, source, ip_str, sizeof(ip_str))) {
       return std::error_code{errno, std::system_category()};
     }
 
-    RouteInfo info;
-    info.metric = 0;
-    
-    // Find first non-loopback interface as fallback
-    for (auto ifa = ifaddrs_ptr; ifa != nullptr; ifa = ifa->ifa_next) {
-      if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET && 
-          !(ifa->ifa_flags & IFF_LOOPBACK) && (ifa->ifa_flags & IFF_UP)) {
-        auto sin = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
-        char ip_str[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
-        info.source_address = ip_str;
-        info.interface_name = ifa->ifa_name;
-        break;
+    RouteInfo info{};
+    info.source_address = ip_str;
+    struct ifaddrs *ifaddrs_ptr;
+    if (getifaddrs(&ifaddrs_ptr) == 0) {
+      const auto size = addr->sa_family == AF_INET6 ? sizeof(in6_addr) : sizeof(in_addr);
+      for (auto ifa = ifaddrs_ptr; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr && ifa->ifa_addr->sa_family == addr->sa_family &&
+            std::memcmp(ip(ifa->ifa_addr), source, size) == 0) {
+          info.interface_name = ifa->ifa_name;
+          break;
+        }
       }
+      freeifaddrs(ifaddrs_ptr);
     }
-    
-    freeifaddrs(ifaddrs_ptr);
-    
-    if (info.source_address.empty()) {
-      return std::error_code{static_cast<int>(std::errc::network_unreachable), std::system_category()};
-    }
-    
+
     log().debug("macOS route found: interface={}, source={}", 
                info.interface_name, info.source_address);
     return info;
