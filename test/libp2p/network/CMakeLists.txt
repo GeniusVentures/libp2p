@@ -3,6 +3,16 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+if(APPLE)
+    addtest(route_helper_test
+        route_helper_test.cpp
+        )
+    target_link_libraries(route_helper_test
+        p2p_route_helper
+        )
+endif()
+
+
 addtest(router_test
     router_test.cpp
     )
